@@ -801,7 +801,7 @@
         <div>
           <h2>${admin ? "All Results" : "My Research Results"}</h2>
           <div class="muted">
-            Excel export includes participant summaries and trial data.
+            Excel export includes individual responses, reaction times and trial data.
           </div>
         </div>
         <button class="btn primary" id="xlsx">
@@ -871,70 +871,70 @@
           exps.map(x => [x.id,x])
         );
 
-        const group = {};
-
+        const group = new Map();
         for (const t of trials) {
-          (group[t.session_id] ??= []).push(t);
+          if (!group.has(t.session_id)) group.set(t.session_id, []);
+          group.get(t.session_id).push(t);
         }
-
+        const questions = new Map();
+        const addQuestion = (id, label) => {
+          if (!questions.has(id)) questions.set(id, `Q${questions.size+1} — ${label || id}`);
+        };
+        for (const e of exps.filter(e => !filterEl.value || e.id === filterEl.value)) {
+          for (const q of e.config?.participant_info?.questions || []) addQuestion(q.id, q.label);
+        }
+        for (const s of sessions) {
+          for (const [id,v] of Object.entries(s.participant_data?.answers || {})) addQuestion(id, v?.label || id);
+        }
+        const ordered = new Map();
+        let maxExposure = 0;
+        for (const s of sessions) {
+          const ts = (group.get(s.id) || []).slice().sort((a,b) => Number(a.global_trial ?? 0)-Number(b.global_trial ?? 0));
+          const ix = ts.map(t => Number(t.global_trial));
+          const valid = ts.every(t => t.global_trial != null && t.global_trial !== "") && ix.every(n => Number.isSafeInteger(n) && n >= 0) && new Set(ix).size === ix.length;
+          const base = valid && ix.length ? ix[0] : 0;
+          const entries = ts.map((t,i) => [valid ? ix[i]-base+1 : i+1,t]);
+          for (const [n] of entries) maxExposure = Math.max(maxExposure,n);
+          ordered.set(s.id,entries);
+        }
+        const headers = ["Participant Code", "Experiment", ...questions.values()];
+        if (headers.length + 3*maxExposure + 1 > 16384) throw new Error("Too many exposure columns for Excel.");
+        for (let n=1;n<=maxExposure;n++) headers.push(`Exposure ${n} — Stimulus`, `Exposure ${n} — Key`, `Exposure ${n} — RT (ms)`);
+        headers.push("Total Duration");
         const summary = sessions.map(s => {
-          const ts = (group[s.id] || []).sort(
-            (a,b) => (a.global_trial || 0) - (b.global_trial || 0)
-          );
-
-          const row = {
-            Participant:s.participant_code,
-            Experiment:expMap[s.experiment_id]?.name || s.experiment_id,
-            Started:s.created_at,
-            Completed:s.completed_at || "",
-            Device:s.device_type || "",
-            Validity:s.validity_status || "",
-            "Total saved trials":ts.length
-          };
-
-          const blockNames = [...new Set(ts.map(t => t.series))];
-
-          for (const bn of blockNames) {
-            const bt = ts.filter(t => t.series === bn);
-            const keys = bt.map(t => t.response_key).filter(Boolean);
-
-            row[`${bn} N`] = bt.length;
-
-            for (const k of ["1","2","3"]) {
-              const n = keys.filter(x => x === k).length;
-              row[`${bn} ${k}`] = n;
-              row[`${bn} ${k} %`] = keys.length
-                ? +(100 * n / keys.length).toFixed(1)
-                : 0;
-            }
-
-            row[`${bn} sequence`] =
-              bt.map(t => t.response_key || "NA").join(",");
-
-            row[`${bn} missing`] =
-              bt.filter(t => t.missing).length;
+          const row = Object.fromEntries(headers.map(h => [h, ""]));
+          row["Participant Code"] = String(s.participant_code ?? "");
+          row.Experiment = expMap[s.experiment_id]?.name || s.experiment_id;
+          for (const [id,h] of questions) {
+            const v = s.participant_data?.answers?.[id];
+            const answer = v && typeof v === "object" && Object.prototype.hasOwnProperty.call(v,"answer") ? v.answer : v;
+            row[h] = Array.isArray(answer) ? answer.join("; ") : answer && typeof answer === "object" ? JSON.stringify(answer) : answer ?? "";
           }
-
-          const sm = s.summary || {};
-
-          row["Natural asymmetry"] = sm.asymmetry_side || "";
-          row["Set large side"] = sm.set_large_side || "";
-          row["Extinguished"] = sm.extinguished ?? "";
-
+          for (const [n,t] of ordered.get(s.id) || []) {
+            const name = t.stimulus_name || [t.stimulus_1,t.stimulus_2].filter(Boolean).join(" | ");
+            const variant = t.metadata?.set_side || t.metadata?.adaptive_set_variant || (t.left_value != null && t.right_value != null ? `${t.left_value} / ${t.right_value}` : "");
+            row[`Exposure ${n} — Stimulus`] = [name,variant].filter(Boolean).join(" | ");
+            const k = t.response_key;
+            const missing = t.missing === true || k == null || k === "";
+            row[`Exposure ${n} — Key`] = missing ? "MISSING" : /^(0|[1-9]\d*)$/.test(String(k)) ? Number(k) : String(k);
+            row[`Exposure ${n} — RT (ms)`] = missing ? "" : t.rt_ms ?? "";
+          }
+          const start = Date.parse(s.created_at), end = Date.parse(s.completed_at);
+          if (s.completed_at && Number.isFinite(start) && Number.isFinite(end) && end >= start) row["Total Duration"] = (end-start)/86400000;
           return row;
         });
 
         const raw = trials.map(t => ({
           Participant:t.participant_code,
           Experiment:expMap[t.experiment_id]?.name || t.experiment_id,
-          Block:t.series,
-          Trial:t.series_trial,
+          Block:t.block_name ?? t.series ?? "",
+          Trial:t.block_trial ?? t.series_trial ?? "",
           Global_Trial:t.global_trial,
           Response_Key:t.response_key || "",
-          Response:t.response || "",
+          Response:t.response_label ?? t.response ?? "",
           RT_ms:t.rt_ms ?? "",
           Missing:t.missing,
-          Stimulus_1:t.stimulus_1 || "",
+          Stimulus_1:t.stimulus_1 || t.stimulus_name || "",
           Stimulus_2:t.stimulus_2 || "",
           Left_Value:t.left_value ?? "",
           Right_Value:t.right_value ?? "",
@@ -955,7 +955,11 @@
 
         const wb = XLSX.utils.book_new();
 
-        const ws1 = XLSX.utils.json_to_sheet(summary);
+        const ws1 = XLSX.utils.json_to_sheet(summary, {header:headers});
+        for (let i=0;i<summary.length;i++) {
+          const cell = ws1[XLSX.utils.encode_cell({r:i+1,c:headers.length-1})];
+          if (cell?.t === "n") cell.z = "[h]:mm:ss";
+        }
         const ws2 = XLSX.utils.json_to_sheet(raw);
         const ws3 = XLSX.utils.json_to_sheet(settings);
 
@@ -976,7 +980,7 @@
 
         XLSX.writeFile(
           wb,
-          `cogexperiments-data-${new Date().toISOString().slice(0,10)}.xlsx`
+          `experimental-platform-detailed-${new Date().toISOString().slice(0,10)}.xlsx`
         );
       } catch (e) {
         showError(e);
