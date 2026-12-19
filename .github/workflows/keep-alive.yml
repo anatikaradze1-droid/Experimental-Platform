@@ -1,0 +1,30 @@
+name: Supabase Keep Alive
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Ping Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          curl --fail --silent --show-error \
+            --max-time 30 \
+            --retry 3 \
+            "${SUPABASE_URL%/}/rest/v1/keep_alive?select=id&id=eq.1" \
+            -H "apikey: ${SUPABASE_ANON_KEY}" \
+            -o response.json
+
+          jq -e 'any(.[]; .id == 1)' response.json
+          echo "Supabase Keep Alive successful!"
